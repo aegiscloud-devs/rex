@@ -1999,8 +1999,17 @@ class AuditEngine:
                 # authoritative ENABLED / DEFAULT_*_POLICY keys. Only if all of
                 # that fails is the section "error" — never "ok".
                 ufw = cmd(["sudo", "-n", "ufw", "status", "verbose"], timeout=8)
+                # A refused or broken sudo writes to stderr and exits non-zero,
+                # but its text ("sudo: /etc/sudo.conf is owned by uid 65534…")
+                # matched none of the markers below, so `ufw` stayed non-empty
+                # and this section graded "ok" while its entire output was
+                # sudo's failure. That is a false clean on the one check that
+                # decides whether the host is firewalled at all. Anything that
+                # is not real ufw output must fall through to the config files.
                 if ("need to be root" in ufw.lower()
                         or "password is required" in ufw.lower()
+                        or _SUDO_REFUSED.search(ufw)
+                        or _SUDO_BROKEN.search(ufw)
                         or _probe_failed(ufw)):
                     ufw = ""
 
@@ -2136,7 +2145,14 @@ class AuditEngine:
                 or "Failed to access socket" in status_out
             if need_root:
                 sudo_out = cmd(["sudo", "-n", client, "status"], timeout=10)
-                if not _probe_failed(sudo_out) and "Failed to access socket" not in sudo_out:
+                # sudo failing before it ran the client is not an answer: the
+                # old test only rejected the "[timeout]"-style sentinel and the
+                # socket error, so a broken sudo became `status_out` and the
+                # unread jail list was then parsed as if it were real output.
+                if (not _probe_failed(sudo_out)
+                        and not _SUDO_REFUSED.search(sudo_out)
+                        and not _SUDO_BROKEN.search(sudo_out)
+                        and "Failed to access socket" not in sudo_out):
                     status_out = sudo_out
                     need_root = False
 
@@ -2664,7 +2680,13 @@ class AuditEngine:
                               or "operation not permitted" in aa.lower())
                 if needs_root:
                     sudo_aa = cmd(["sudo", "-n", "aa-status"], timeout=15)
+                    # Same rule as the firewall probe: a sudo that refused or
+                    # never started produced no profile counts, and treating its
+                    # error text as an answer hides that the counts were never
+                    # read.
                     retry_ok = (not _probe_failed(sudo_aa)
+                                and not _SUDO_REFUSED.search(sudo_aa)
+                                and not _SUDO_BROKEN.search(sudo_aa)
                                 and "enough privilege" not in sudo_aa.lower()
                                 and "password is required" not in sudo_aa.lower())
                     if retry_ok:
@@ -3782,7 +3804,24 @@ def _nm_dns_link():
          "--active"], timeout=8)
     if not out or _probe_failed(out):
         return None
-    for line in out.splitlines():
+    # The docstring promises the default-route link, but this returned the
+    # FIRST non-bridge connection nmcli listed. With a connected-but-idle
+    # wired profile ahead of a live Wi-Fi link that is the wrong connection:
+    # the encrypted resolvers get written to a profile that carries no
+    # traffic, the real default path keeps the DHCP resolver, and the host
+    # stays on plaintext DNS while the plan looked successful. Put the line
+    # naming the actual default device first so the scan below finds it.
+    lines = out.splitlines()
+    route = AuditEngine._cmd(["ip", "route", "show", "default"], timeout=8)
+    default_devs = set()
+    if route and not _probe_failed(route):
+        default_devs = set(re.findall(r"\bdev\s+(\S+)", route))
+    if default_devs:
+        preferred = [ln for ln in lines
+                     if any(d in ln.split(":") for d in default_devs)]
+        if preferred:
+            lines = preferred + [ln for ln in lines if ln not in preferred]
+    for line in lines:
         name, _, rest = line.replace("\\:", "\x00").partition(":")
         dev, _, ctype = rest.partition(":")
         name = name.replace("\x00", ":").strip()
