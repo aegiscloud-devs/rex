@@ -55,21 +55,28 @@ def test_severity_triad_legible_on_dark_bg():
     assert red != rexmod.COLORS["cyan"]
 
 
-def test_ui_font_stack_prefers_ubuntu():
+def test_ui_font_stack_leads_with_platform_face():
     # rex renders in the platform face. 'DM Mono' (the previous lead family) is
-    # not installed on stock Ubuntu, and Qt substitutes unknown families
+    # not installed on stock hosts, and Qt substitutes unknown families
     # silently -- so leading with an absent family meant rendering in an
     # accidental fallback rather than a chosen typeface.
     original_has_qt = rexmod.HAS_QT
     try:
         rexmod.HAS_QT = False
-        assert rexmod._ui_font_stack() == (
-            "'Ubuntu Sans', 'DejaVu Sans', sans-serif"
-        )
-        # With Qt available the stack leads with Ubuntu *if installed*. Do not
-        # flip HAS_QT back on here: QFontDatabase.families() aborts the process
-        # when no QApplication exists, and a bare pytest run has none. The live
-        # resolution is covered by test_ui_font_stack_resolves_to_installed_family.
+        stack = rexmod._ui_font_stack()
+        # No live QApplication in a bare pytest run, so the full ordered list is
+        # emitted; the lead family is the platform's own UI face.
+        assert stack.endswith("sans-serif")
+        lead = stack.split(",")[0].strip().strip("'")
+        if rexmod.IS_WIN:
+            assert lead == "Segoe UI"
+        elif rexmod.IS_MAC:
+            assert lead == ".AppleSystemUIFont"
+        else:
+            assert lead == "Ubuntu"
+        # Windows and macOS faces must never appear as a Linux lead.
+        if not rexmod.IS_WIN:
+            assert "Segoe UI" not in stack
     finally:
         rexmod.HAS_QT = original_has_qt
 
@@ -79,8 +86,14 @@ def test_mono_font_stack_keeps_monospace_last():
     # a generic monospace keyword so alignment survives a missing Ubuntu Mono.
     stack = rexmod._mono_font_stack()
     assert stack.rstrip().endswith("monospace")
-    assert "Ubuntu" in stack
     assert "DM Mono" not in stack
+    # The lead mono face is the platform's own, so the stack is usable on every
+    # OS rather than only where Ubuntu Mono is installed.
+    lead = stack.split(",")[0].strip().strip("'")
+    expected = ("Consolas" if rexmod.IS_WIN
+                else "Menlo" if rexmod.IS_MAC
+                else "Ubuntu Mono")
+    assert lead == expected
 
 
 def test_display_font_stack_falls_back_to_ui_stack():

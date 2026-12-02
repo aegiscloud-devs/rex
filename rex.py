@@ -14,6 +14,7 @@
 
 import base64
 import contextlib
+import ctypes
 import datetime
 import hashlib
 import json
@@ -867,21 +868,68 @@ def _installed_font_families():
         return set()
 
 
+def _ui_font_families():
+    """Preferred proportional families for the running platform, best first.
+
+    Each platform ships its own UI face, so the stack must lead with that
+    platform's family. Listing only Ubuntu families made rex render in an
+    accidental substitute on Windows and macOS, where none of them exist and
+    Qt silently swaps in a generic default instead of failing loudly."""
+    if IS_WIN:
+        return ["Segoe UI", "Segoe UI Variable Text", "Tahoma", "Arial"]
+    if IS_MAC:
+        return [".AppleSystemUIFont", "SF Pro Text", "Helvetica Neue",
+                "Helvetica"]
+    return ["Ubuntu", "Ubuntu Sans", "Cantarell", "DejaVu Sans"]
+
+
+def _mono_font_families():
+    """Preferred monospace families for the running platform, best first.
+
+    Monospace is functional here, not decorative: scan output and findings
+    render in fixed columns and a proportional face would destroy that
+    alignment. Consolas and Menlo are the platform equivalents of Ubuntu Mono."""
+    if IS_WIN:
+        return ["Consolas", "Cascadia Mono", "Lucida Console", "Courier New"]
+    if IS_MAC:
+        return ["Menlo", "SF Mono", "Monaco", "Courier New"]
+    return ["Ubuntu Mono", "Ubuntu Sans Mono", "DejaVu Sans Mono",
+            "Liberation Mono"]
+
+
+def _font_stack(candidates, generic):
+    """Build a CSS font stack from platform candidates.
+
+    Only families actually present are listed, so Qt never has to substitute a
+    family nobody chose. Windows and macOS always keep their lead family even
+    when Qt does not enumerate it -- macOS reports its system face as the
+    hidden '.AppleSystemUIFont' family, which QFontDatabase omits."""
+    installed = _installed_font_families()
+    if installed:
+        chosen = [f for f in candidates if f in installed]
+        if (IS_WIN or IS_MAC) and candidates[0] not in chosen:
+            chosen.insert(0, candidates[0])
+        if not chosen:
+            chosen = list(candidates)
+    else:
+        # No live QApplication (headless run or test): emit the full ordered
+        # list and let the renderer resolve it.
+        chosen = list(candidates)
+    return ", ".join([f"'{f}'" for f in chosen] + [generic])
+
+
 def _ui_font_stack():
     """Proportional face for chrome, labels, buttons and dialogs.
 
-    'Ubuntu' is the platform face, installed by default on every Ubuntu host,
-    so rex renders in the system's own typeface instead of whatever Qt happens
-    to substitute. The old stack led with 'DM Mono', which is NOT installed
-    here: Qt silently swaps unknown families for a generic default, so rex had
-    been rendering in an accidental fallback rather than the intended face.
+    rex renders in the system's own typeface rather than whatever Qt happens to
+    substitute: Segoe UI on Windows, the macOS system face, Ubuntu on Linux. The
+    old stack led with 'DM Mono', which is NOT installed here, so rex had been
+    rendering in an accidental fallback rather than the intended face.
 
     Chrome is deliberately proportional rather than mono; the monospace face
     is reserved for scan output and findings, where column alignment is
     functional rather than decorative."""
-    if "Ubuntu" in _installed_font_families():
-        return "'Ubuntu', 'Ubuntu Sans', 'DejaVu Sans', sans-serif"
-    return "'Ubuntu Sans', 'DejaVu Sans', sans-serif"
+    return _font_stack(_ui_font_families(), "sans-serif")
 
 
 def _mono_font_stack():
@@ -889,12 +937,9 @@ def _mono_font_stack():
 
     Monospace is a functional choice here, not decoration: the audit log and
     findings render in fixed columns and proportional text would destroy that
-    alignment. 'Ubuntu Mono' keeps it in the same family as the chrome so the
-    output still reads as one product."""
-    if "Ubuntu Mono" in _installed_font_families():
-        return ("'Ubuntu Mono', 'Ubuntu Sans Mono', 'DejaVu Sans Mono', "
-                "'Liberation Mono', monospace")
-    return "'Ubuntu Sans Mono', 'DejaVu Sans Mono', 'Liberation Mono', monospace"
+    alignment. The platform mono face keeps it in the same family as the chrome
+    so the output still reads as one product."""
+    return _font_stack(_mono_font_families(), "monospace")
 
 
 def _display_font_stack():
@@ -903,12 +948,32 @@ def _display_font_stack():
     The plugin's stylesheet documents its display face (Syne) as illegible
     below 14px -- wide, low-contrast letterforms close up at small sizes -- so
     this must only be used for >=14px labels, never rex's 10-11px secondary
-    text. Syne is not installed on stock Ubuntu, so the effective result is the
-    Ubuntu UI stack; the branch is kept so a host that does have Syne still
+    text. Syne is not installed on stock hosts, so the effective result is the
+    platform UI stack; the branch is kept so a host that does have Syne still
     gets the intended display face."""
     if "Syne" in _installed_font_families():
-        return "'Syne', 'Ubuntu', 'Ubuntu Sans', 'DejaVu Sans', sans-serif"
+        return "'Syne', " + _ui_font_stack()
     return _ui_font_stack()
+
+
+def _default_ui_family():
+    """Single family name for the application-wide QFont, or None.
+
+    main() sets this app-wide so dialogs and widgets without an explicit
+    stylesheet inherit the platform face instead of Qt's generic default. On
+    Windows and macOS the lead family is trusted without an installed-check for
+    the same reason as _font_stack: it is part of the OS, and macOS does not
+    enumerate its system face."""
+    families = _ui_font_families()
+    installed = _installed_font_families()
+    if IS_WIN or IS_MAC:
+        return families[0]
+    if not installed:
+        return None
+    for name in families:
+        if name in installed:
+            return name
+    return None
 
 
 AUDIT_SECTIONS = [
@@ -7228,19 +7293,27 @@ def main(argv=None):
 
     app = QApplication(sys.argv)
     # Set the family app-wide (preserving the default point size) so dialogs and
-    # widgets without an explicit stylesheet inherit Ubuntu rather than Qt's
-    # generic default. QFontDatabase needs a live QApplication -- it aborts the
+    # widgets without an explicit stylesheet inherit this platform's UI face
+    # rather than Qt's generic default. QFontDatabase needs a live QApplication
+    # -- it aborts the
     # process rather than raising when there isn't one -- so this is skipped
     # when a test has substituted a stand-in application object.
-    _families = _installed_font_families()
-    if _families:
+    _family = _default_ui_family()
+    if _family:
         _af = app.font()
-        _af.setFamily("Ubuntu" if "Ubuntu" in _families
-                      else ("Ubuntu Sans" if "Ubuntu Sans" in _families
-                            else _af.family()))
+        _af.setFamily(_family)
         app.setFont(_af)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(VERSION)
+    # Windows groups taskbar buttons by AppUserModelID. Without an explicit one
+    # the process inherits the Python interpreter's identity, so the taskbar
+    # shows the Python icon and groups rex with unrelated scripts.
+    if IS_WIN:
+        # Best-effort: a taskbar cosmetic must never stop rex from starting, so
+        # a locked-down shell32 is ignored rather than fatal.
+        with contextlib.suppress(Exception):
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                f"io.aegis.rex.{VERSION}")
     # App-level icon so dialogs and the taskbar inherit the seal without every
     # window setting it individually.
     app.setWindowIcon(rx_seal_icon())
